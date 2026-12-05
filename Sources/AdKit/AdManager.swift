@@ -25,6 +25,7 @@ import GoogleMobileAds
 import UserMessagingPlatform
 import AppTrackingTransparency
 import FirebaseCore
+import FirebaseAnalytics
 
 // MARK: - Ad unit IDs
 
@@ -121,21 +122,34 @@ public final class AdManager: NSObject, ObservableObject {
     }
 
     /// Call once when the first screen appears. Shows the consent form (EU), asks for
-    /// tracking permission, starts the Mobile Ads SDK and preloads ads.
+    /// tracking permission, then starts the Mobile Ads SDK and preloads ads.
+    /// Nothing ad-related starts before the tracking prompt has been answered.
     public func start() async {
         guard !isStarted else { return }
         isStarted = true
 
+        // The consent form and the tracking prompt can only be shown while the
+        // app is active.
+        await waitUntilActive()
+
+        // If the user already answered both the consent form and the tracking
+        // prompt in an earlier session, ads can start right away while the
+        // consent info update runs.
+        if ConsentInformation.shared.canRequestAds,
+           ATTrackingManager.trackingAuthorizationStatus != .notDetermined {
+            startAdsIfAllowed()
+        }
+
         await gatherConsent()
-        await requestTrackingPermission()
+        await requestTrackingPermissionIfNeeded()
 
-        guard ConsentInformation.shared.canRequestAds else { return }
+        // Analytics stays off until the tracking question has been asked
+        // (FIREBASE_ANALYTICS_COLLECTION_ENABLED is false in Info.plist).
+        if FirebaseApp.app() != nil {
+            Analytics.setAnalyticsCollectionEnabled(true)
+        }
 
-        _ = await MobileAds.shared.start()
-        canRequestAds = true
-        loadInterstitial()
-        loadRewarded()
-        loadAppOpen()
+        startAdsIfAllowed()
     }
 
     private func gatherConsent() async {
@@ -143,13 +157,53 @@ public final class AdManager: NSObject, ObservableObject {
             try await ConsentInformation.shared.requestConsentInfoUpdate(with: RequestParameters())
             try await ConsentForm.loadAndPresentIfRequired(from: nil)
         } catch {
+            // A network or form error must not block the app; UMP keeps the
+            // last known consent state and canRequestAds reflects it.
             print("[AdKit] Consent error: \(error.localizedDescription)")
         }
     }
 
-    private func requestTrackingPermission() async {
-        guard ATTrackingManager.trackingAuthorizationStatus == .notDetermined else { return }
-        _ = await ATTrackingManager.requestTrackingAuthorization()
+    private func requestTrackingPermissionIfNeeded() async {
+        // iOS silently ignores the request (status stays .notDetermined, no
+        // alert) when the app isn't fully active or another sheet or alert is
+        // still on screen, for example while the consent form is dismissing.
+        // So wait for that, ask, and ask again if it was ignored.
+        for attempt in 1...4 {
+            guard ATTrackingManager.trackingAuthorizationStatus == .notDetermined else { break }
+            try? await Task.sleep(nanoseconds: attempt == 1 ? 1_000_000_000 : 1_500_000_000)
+            await waitUntilActive()
+            await waitUntilNothingPresented()
+            let status = await ATTrackingManager.requestTrackingAuthorization()
+            print("[AdKit] ATT attempt \(attempt) status: \(status.rawValue)")
+        }
+    }
+
+    /// Waits (up to about 5 seconds) until no sheet, alert or form is on screen.
+    private func waitUntilNothingPresented() async {
+        for _ in 0..<25 {
+            let root = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first(where: { $0.isKeyWindow })?
+                .rootViewController
+            if root?.presentedViewController == nil { return }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+
+    private func waitUntilActive() async {
+        while UIApplication.shared.applicationState != .active {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+
+    private func startAdsIfAllowed() {
+        guard !canRequestAds, ConsentInformation.shared.canRequestAds else { return }
+        canRequestAds = true
+        MobileAds.shared.start(completionHandler: nil)
+        loadInterstitial()
+        loadRewarded()
+        loadAppOpen()
     }
 
     /// Show a "Privacy options" button in Settings when this is true (required for EU users).
@@ -159,6 +213,7 @@ public final class AdManager: NSObject, ObservableObject {
 
     public func presentPrivacyOptions() async {
         try? await ConsentForm.presentPrivacyOptionsForm(from: nil)
+        startAdsIfAllowed()
     }
 
     // MARK: Interstitial
